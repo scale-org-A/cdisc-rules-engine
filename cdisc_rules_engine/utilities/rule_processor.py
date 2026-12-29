@@ -1,0 +1,708 @@
+import re
+
+from typing import List, Optional, Tuple
+from cdisc_rules_engine.enums.rule_types import RuleTypes
+from cdisc_rules_engine.interfaces.cache_service_interface import (
+    CacheServiceInterface,
+)
+from cdisc_rules_engine.models.dataset.dataset_interface import (
+    DatasetInterface,
+)
+from cdisc_rules_engine.models.dataset_metadata import (
+    DatasetMetadata,
+)
+from cdisc_rules_engine.models.library_metadata_container import (
+    LibraryMetadataContainer,
+)
+from cdisc_rules_engine.constants.classes import (
+    FINDINGS_ABOUT,
+    FINDINGS,
+)
+from cdisc_rules_engine.constants.rule_constants import ALL_KEYWORD
+from cdisc_rules_engine.constants.use_cases import USE_CASE_DOMAINS
+from cdisc_rules_engine.interfaces import ConditionInterface
+from cdisc_rules_engine.models.operation_params import OperationParams
+from cdisc_rules_engine.exceptions.custom_exceptions import (
+    DomainNotFoundError,
+    OperationError,
+)
+from cdisc_rules_engine.operations import operations_factory
+from cdisc_rules_engine.operations.base_operation import BaseOperation
+from cdisc_rules_engine.services import logger
+from cdisc_rules_engine.utilities.data_processor import DataProcessor
+from cdisc_rules_engine.utilities.utils import (
+    get_operations_cache_key,
+    search_in_list,
+)
+from cdisc_rules_engine.models.external_dictionaries_container import (
+    ExternalDictionariesContainer,
+)
+from cdisc_rules_engine.models.sdtm_dataset_metadata import SDTMDatasetMetadata
+from cdisc_rules_engine.interfaces.data_service_interface import (
+    DataServiceInterface,
+)
+from cdisc_rules_engine.utilities.sdtm_utilities import is_custom_domain
+
+
+class RuleProcessor:
+    def __init__(
+        self,
+        data_service: DataServiceInterface,
+        cache: CacheServiceInterface,
+        library_metadata: LibraryMetadataContainer = None,
+    ):
+        self.data_service = data_service
+        self.cache = cache
+        self.library_metadata = library_metadata
+
+    DATASET_PROPERTY_KEYWORDS: dict = {
+        "SUPP--": lambda md: bool(md.is_supp),
+        "SQ--": lambda md: bool(md.is_supp),
+        "AP--": lambda md: bool(md.is_ap),
+        "SPLIT DATASETS": lambda md: bool(md.is_split),
+        "AP SPLIT DATASETS": lambda md: (
+            bool(md.is_ap) and bool(md.is_split) and not bool(md.is_supp)
+        ),
+    }
+
+    @classmethod
+    def _matched_property_keyword(
+        cls, dataset_metadata: SDTMDatasetMetadata, domains_to_check: List[str]
+    ) -> bool:
+        for keyword, predicate in cls.DATASET_PROPERTY_KEYWORDS.items():
+            if keyword in domains_to_check and predicate(dataset_metadata):
+                return True
+        return False
+
+    @classmethod
+    def rule_applies_to_domain(
+        cls, dataset_metadata: SDTMDatasetMetadata, rule: dict
+    ) -> bool:
+        domains = rule.get("domains") or {}
+        included_domains = domains.get("Include", [])
+        excluded_domains = domains.get("Exclude", [])
+
+        is_included = cls._is_domain_name_included(dataset_metadata, included_domains)
+        is_excluded = cls._is_domain_name_excluded(dataset_metadata, excluded_domains)
+
+        return is_included and not is_excluded
+
+    @classmethod
+    def _is_domain_name_included(
+        cls,
+        dataset_metadata: SDTMDatasetMetadata,
+        included_domains: List[str],
+    ) -> bool:
+        if not included_domains:
+            return True
+
+        if (
+            dataset_metadata.domain in included_domains
+            or dataset_metadata.name in included_domains
+            or ALL_KEYWORD in included_domains
+        ):
+            return True
+        if cls._matched_property_keyword(dataset_metadata, included_domains):
+            return True
+        return False
+
+    @classmethod
+    def _is_domain_name_excluded(
+        cls, dataset_metadata: SDTMDatasetMetadata, excluded_domains: List[str]
+    ) -> bool:
+        """
+        If excluded domains are specified,
+         and the domain is in the list of excluded domains,
+         domain is excluded.
+
+        In other cases domain is not excluded.
+        """
+        if not excluded_domains:
+            return False
+
+        if (
+            dataset_metadata.domain in excluded_domains
+            or dataset_metadata.name in excluded_domains
+            or dataset_metadata.unsplit_name in excluded_domains
+            or ALL_KEYWORD in excluded_domains
+        ):
+            return True
+        if cls._matched_property_keyword(dataset_metadata, excluded_domains):
+            return True
+        return False
+
+    def rule_applies_to_data_structure(
+        self, rule, dataset_metadata: SDTMDatasetMetadata
+    ):
+        datastructures = rule.get("data_structures") or {}
+        included_datastructures = datastructures.get("Include", [])
+        excluded_datastructures = datastructures.get("Exclude", [])
+        is_included = True
+        is_excluded = False
+        if not included_datastructures and not excluded_datastructures:
+            return True
+        if included_datastructures:
+            if ALL_KEYWORD in included_datastructures:
+                return True
+        ds = self.data_service.get_data_structure(
+            dataset_metadata,
+        )
+        if ds and (ds not in included_datastructures):
+            is_included = False
+        if ds and (ds in excluded_datastructures):
+            is_excluded = True
+        return is_included and not is_excluded
+
+    def rule_applies_to_class(
+        self,
+        rule,
+        dataset_metadata: "SDTMDatasetMetadata",
+    ):
+        """
+        If included classes are specified and the class
+        is not in the list of included classes return false.
+
+        If excluded classes are specified and the class
+        is in the list of excluded classes return false
+
+        Else return true.
+
+        Rule authors can specify classes to include that we cannot detect.
+        In this case, the get_dataset_class method will return None,
+        but included_classes will have values.
+        This will result in a rule not running when it is supposed to.
+        We filter out non-detectable classes here, so that rule authors
+        can specify them without it affecting if the rule runs or not.
+        """
+        classes = rule.get("classes") or {}
+        included_classes = classes.get("Include", [])
+        excluded_classes = classes.get("Exclude", [])
+        is_included = True
+        is_excluded = False
+        if included_classes:
+            if ALL_KEYWORD in included_classes:
+                return True
+            variables = self.data_service.get_variables_metadata(
+                dataset_name=dataset_metadata.name
+            ).data.variable_name
+            class_name = self.data_service.get_dataset_class(
+                variables,
+                dataset_metadata,
+            )
+            if (class_name not in included_classes) and not (
+                class_name == FINDINGS_ABOUT and FINDINGS in included_classes
+            ):
+                is_included = False
+        if excluded_classes:
+            variables = self.data_service.get_variables_metadata(
+                dataset_name=dataset_metadata.name
+            ).data.variable_name
+            class_name = self.data_service.get_dataset_class(
+                variables,
+                dataset_metadata,
+            )
+            if class_name and (
+                (class_name in excluded_classes)
+                or (class_name == FINDINGS_ABOUT and FINDINGS in excluded_classes)
+            ):
+                is_excluded = True
+        return is_included and not is_excluded
+
+    def rule_applies_to_use_case(
+        self,
+        rule: dict,
+        standard: str,
+        standard_substandard: str,
+        dataset_metadata,
+        custom_domain_use_case: str,
+    ) -> bool:
+        if standard.lower() != "tig":
+            return True
+        use_cases = (
+            [uc.strip() for uc in rule.get("use_case", "").split(",")]
+            if rule.get("use_case")
+            else []
+        )
+        substandard = standard_substandard.upper()
+        if substandard not in USE_CASE_DOMAINS:
+            return False
+        domain_to_check = dataset_metadata.domain
+        if dataset_metadata.is_supp and dataset_metadata.rdomain:
+            domain_to_check = dataset_metadata.rdomain
+        # Handle ADaM datasets with AD prefix
+        if substandard == "ADAM" and domain_to_check.startswith("AD"):
+            return "ANALYSIS" in use_cases
+
+        # Standard domain check
+        allowed_domains = set()
+        for use in use_cases:
+            if use in USE_CASE_DOMAINS[substandard]:
+                allowed_domains.update(USE_CASE_DOMAINS[substandard][use])
+        if domain_to_check in allowed_domains:
+            return True
+
+        domain_is_custom = is_custom_domain(self.library_metadata, domain_to_check)
+        if not domain_is_custom:
+            return False
+        if not custom_domain_use_case:
+            raise ValueError(
+                f"Custom domain '{domain_to_check}' requires a use case -uc in validation command but none was provided."
+            )
+        return custom_domain_use_case in use_cases
+
+    @classmethod
+    def rule_applies_to_entity(
+        cls, dataset_metadata: DatasetMetadata, rule: dict
+    ) -> bool:
+        """
+        Check that rule is applicable to entity
+        """
+        entities = rule.get("entities") or {}
+        included_entities = entities.get("Include", [])
+        excluded_entities = entities.get("Exclude", [])
+        is_included = (
+            dataset_metadata.name in included_entities
+            or ALL_KEYWORD in included_entities
+        )
+        is_excluded = (
+            dataset_metadata.name in excluded_entities
+            or ALL_KEYWORD in excluded_entities
+        )
+        return not entities or (is_included and not is_excluded)
+
+    def valid_rule_structure(self, rule) -> bool:
+        required_keys = ["standards", "core_id"]
+        for key in required_keys:
+            if key not in rule:
+                return False
+        return True
+
+    @staticmethod
+    def _ct_package_type_api_name(ct_package_type: str | None) -> str:
+        if ct_package_type is None:
+            return None
+        return f"{ct_package_type.lower()}ct"
+
+    def perform_rule_operations(
+        self,
+        rule: dict,
+        dataset: DatasetInterface,
+        dataset_metadata: SDTMDatasetMetadata,
+        standard: str,
+        standard_version: str,
+        standard_substandard: str,
+        external_dictionaries: ExternalDictionariesContainer = ExternalDictionariesContainer(),
+        **kwargs,
+    ) -> DatasetInterface:
+        """
+        Applies rule operations to the dataset.
+        Returns the processed dataset. Operation result is appended as a new column.
+        """
+        operations: List[dict] = rule.get("operations") or []
+        if not operations:
+            # stop function execution if no operations have been provided
+            return dataset
+
+        dataset_copy = dataset.copy()
+        previous_operations = []
+        for operation in operations:
+            # change -- pattern to domain name
+            original_target: str = operation.get("name")
+            target: str = original_target
+            domain: str = operation.get("domain", dataset_metadata.unsplit_name)
+            wildcard_replacement: str = operation.get(
+                "domain", dataset_metadata.wildcard_replacement
+            )
+            if target and target.startswith("--") and domain:
+                # Not a study wide operation
+                target = BaseOperation._replace_variable_wildcard(
+                    target, wildcard_replacement
+                )
+            if domain and domain.startswith(("SUPP", "SQ")) and domain.endswith("--"):
+                rdomain = getattr(dataset_metadata, "rdomain", None)
+                if rdomain:
+                    domain = domain.replace("--", rdomain)
+
+            # get necessary operation
+            operation_params = OperationParams(
+                attribute_name=operation.get("attribute_name", ""),
+                case_sensitive=operation.get("case_sensitive", True),
+                codelist=operation.get("codelist"),
+                codelist_code=operation.get("codelist_code"),
+                codelists=operation.get("codelists"),
+                core_id=rule.get("core_id"),
+                ct_attribute=operation.get("ct_attribute"),
+                ct_package_type=RuleProcessor._ct_package_type_api_name(
+                    operation.get("ct_package_type")
+                ),
+                ct_package_types=[
+                    RuleProcessor._ct_package_type_api_name(ct_package_type)
+                    for ct_package_type in operation.get("ct_package_types", [])
+                ],
+                ct_version=operation.get("version"),
+                define_xml_path=kwargs.get("define_xml_path"),
+                dataframe=dataset_copy,
+                dataframe_metadata=dataset_metadata,
+                delimiter=operation.get("delimiter"),
+                dictionary_term_type=operation.get("dictionary_term_type"),
+                domain=domain,
+                domain_class=operation.get("domain_class"),
+                evaluation_dataset_metadata=dataset_metadata,
+                external_dictionaries=external_dictionaries,
+                external_dictionary_term_variable=operation.get(
+                    "external_dictionary_term_variable"
+                ),
+                external_dictionary_type=operation.get("external_dictionary_type"),
+                filter=operation.get("filter", None),
+                grouping=operation.get("group", []),
+                grouping_aliases=operation.get("group_aliases"),
+                key_name=operation.get("key_name", ""),
+                key_value=operation.get("key_value", ""),
+                level=operation.get("level"),
+                map=operation.get("map"),
+                namespace=operation.get("namespace"),
+                operation_id=operation.get("id"),
+                operation_name=operation.get("operator"),
+                original_target=original_target,
+                subtract=operation.get("subtract"),
+                regex=operation.get("regex"),
+                returntype=operation.get("returntype"),
+                source=operation.get("source"),
+                standard=standard,
+                standard_substandard=standard_substandard,
+                standard_version=standard_version,
+                target=target,
+                term_code=operation.get("term_code"),
+                term_pref_term=operation.get("term_pref_term"),
+                term_value=operation.get("term_value"),
+                value_is_reference=operation.get("value_is_reference", False),
+                order_insensitive=operation.get("order_insensitive", True),
+            )
+            try:
+                # execute operation
+                dataset_copy = self._execute_operation(
+                    operation_params, dataset_copy, previous_operations
+                )
+            except (DomainNotFoundError, KeyError):
+                raise
+            except Exception as e:
+                error_detail = getattr(e, "message", None) or str(e)
+                raise OperationError(
+                    f"Failed to execute rule operation. "
+                    f"Operation: {operation_params.operation_name}, "
+                    f"Target: {target}, Domain: {domain}, "
+                    f"Error: {error_detail}"
+                )
+            previous_operations.append(operation_params.operation_name)
+
+            logger.info(
+                f"Processed rule operation. "
+                f"operation={operation_params.operation_name}, rule={rule}"
+            )
+        return dataset_copy
+
+    def _execute_operation(
+        self,
+        operation_params: OperationParams,
+        evaluation_dataset: DatasetInterface,
+        previous_operations: List[str] = [],
+    ):
+        """
+        Internal method that executes the given operation.
+        Checks the cache first, if the operation result is not found
+        in cache -> executes it and adds to the cache.
+        """
+        # check cache
+        cache_key = get_operations_cache_key(
+            core_id=operation_params.core_id,
+            operation_name=operation_params.operation_name,
+            evaluation_dataset_name=operation_params.evaluation_dataset_metadata.name,
+            domain=operation_params.domain,
+            grouping=";".join(operation_params.grouping),
+            target_variable=operation_params.target,
+            operation_id=operation_params.operation_id,
+        )
+        if previous_operations:
+            cache_key = f'{cache_key}-{";".join(previous_operations)}'
+        result: DatasetInterface = self.cache.get(cache_key)
+        if result is not None:
+            return result
+
+        if not self.is_current_domain(
+            operation_params.dataframe, operation_params.domain
+        ):
+            # download other domain
+            dataset_metadata: DatasetMetadata = search_in_list(
+                self.data_service.get_datasets(),
+                lambda item: (
+                    item.unsplit_name == operation_params.domain
+                    or (
+                        operation_params.domain.endswith("--")
+                        and item.unsplit_name.startswith(operation_params.domain[:-2])
+                    )
+                ),
+            )
+            if dataset_metadata is None:
+                raise DomainNotFoundError(
+                    f"Failed to execute rule operation. "
+                    f"Domain {operation_params.domain} does not exist. "
+                    f"Operation: {operation_params.operation_name}, "
+                    f"Target: {operation_params.target}, "
+                    f"Core ID: {operation_params.core_id}"
+                )
+            operation_params.dataframe = self.data_service.get_dataset(
+                dataset_name=dataset_metadata.name
+            )
+            operation_params.dataframe_metadata = dataset_metadata
+
+        # call the operation
+        operation = operations_factory.get_service(
+            operation_params.operation_name,
+            operation_params=operation_params,
+            evaluation_dataset=evaluation_dataset,
+            cache=self.cache,
+            data_service=self.data_service,
+            library_metadata=self.library_metadata,
+        )
+        result = operation.execute()
+        if not DataProcessor.is_dummy_data(self.data_service):
+            self.cache.add(cache_key, result)
+        return result
+
+    def is_current_domain(self, dataset, target_domain):
+        if not target_domain:
+            return True
+        elif not self.is_relationship_dataset(target_domain):
+            return (
+                "DOMAIN" in dataset
+                and not dataset.empty
+                and dataset["DOMAIN"].iloc[0] == target_domain
+            )
+        else:
+            # Always lookup relationship datasets when performing operations on them.
+            return False
+
+    def is_relationship_dataset(self, dataset_name: str) -> bool:
+        # TODO: this should come from the library and from the dataset metadata
+        if dataset_name in ["RELREC", "RELSUB", "CO"]:
+            result = True
+        elif dataset_name.startswith("SUPP"):
+            result = True
+        elif dataset_name.startswith("SQ"):
+            result = True
+        else:
+            result = False
+        logger.info(
+            f"is_relationship_dataset. dataset_name={dataset_name}, result={result}"
+        )
+        return result
+
+    def _replace_wildcards_in_value(self, value, domain: str):
+        if value is None:
+            return value
+        if isinstance(value, str):
+            return value.replace("--", domain)
+        elif isinstance(value, list):
+            return [self._replace_wildcards_in_value(item, domain) for item in value]
+        elif isinstance(value, set):
+            return {self._replace_wildcards_in_value(item, domain) for item in value}
+        elif isinstance(value, dict):
+            return {
+                self._replace_wildcards_in_value(
+                    k, domain
+                ): self._replace_wildcards_in_value(v, domain)
+                for k, v in value.items()
+            }
+        elif isinstance(value, tuple):
+            return tuple(
+                self._replace_wildcards_in_value(item, domain) for item in value
+            )
+        else:
+            return value
+
+    @staticmethod
+    def duplicate_conditions_for_all_targets(
+        conditions: ConditionInterface, targets: List[str]
+    ) -> dict:
+        """
+        Given a list of conditions duplicates the condition for all targets as necessary
+        """
+        conditions_dict = conditions.get_conditions()
+        new_conditions_dict = {}
+        for key, conditions_list in conditions_dict.items():
+            new_conditions_list = []
+            for condition in conditions_list:
+                if condition.should_copy():
+                    new_conditions_list.extend(
+                        [condition.copy().set_target(target) for target in targets]
+                    )
+                else:
+                    new_conditions_list.append(condition)
+            new_conditions_dict[key] = new_conditions_list
+        return new_conditions_dict
+
+    @staticmethod
+    def log_suitable_for_validation(rule_id: str, dataset_name: str):
+        logger.info(
+            f"is_suitable_for_validation. rule id={rule_id}, "
+            f"dataset={dataset_name}, result=True"
+        )
+        return True, ""
+
+    def is_suitable_for_validation(
+        self,
+        rule: dict,
+        dataset_metadata: SDTMDatasetMetadata,
+        standard: str,
+        substandard: str,
+        use_case: str,
+    ) -> Tuple[bool, str]:
+        """Check if rule is suitable and return reason if not"""
+        rule_id = rule.get("core_id", "unknown")
+        dataset_name = dataset_metadata.name
+        if not self.valid_rule_structure(rule):
+            reason = f"Rule skipped - invalid rule structure for rule id={rule_id}"
+            logger.info(f"is_suitable_for_validation. {reason}, result=False")
+            return False, reason
+        if (
+            rule.get("rule_type") == RuleTypes.JSONATA.value
+            and dataset_metadata.name == "json"
+        ):
+            return self.log_suitable_for_validation(rule_id, dataset_name)
+        if not self.rule_applies_to_use_case(
+            rule,
+            standard,
+            substandard,
+            dataset_metadata,
+            use_case,
+        ):
+            reason = (
+                f"Rule skipped - doesn't apply to use case for "
+                f"rule id={rule_id}, dataset={dataset_name}"
+            )
+            logger.info(f"is_suitable_for_validation. {reason}, result=False")
+            return False, reason
+        if not self.rule_applies_to_data_structure(rule, dataset_metadata):
+            reason = (
+                f"Rule skipped - doesn't apply to data structure for "
+                f"rule id={rule_id}, dataset={dataset_name}"
+            )
+            logger.info(f"is_suitable_for_validation. {reason}, result=False")
+            return False, reason
+        if not self.rule_applies_to_domain(dataset_metadata, rule):
+            reason = (
+                f"Rule skipped - doesn't apply to domain for "
+                f"rule id={rule_id}, dataset={dataset_name}"
+            )
+            logger.info(f"is_suitable_for_validation. {reason}, result=False")
+            return False, reason
+        if not self.rule_applies_to_class(rule, dataset_metadata):
+            reason = (
+                f"Rule skipped - doesn't apply to class for "
+                f"rule id={rule_id}, dataset={dataset_name}"
+            )
+            logger.info(f"is_suitable_for_validation. {reason}, result=False")
+            return False, reason
+        if not self.rule_applies_to_entity(dataset_metadata, rule):
+            reason = (
+                f"Rule skipped - doesn't apply to entity for "
+                f"rule id={rule_id}, dataset={dataset_name}"
+            )
+            logger.info(f"is_suitable_for_validation. {reason}, result=False")
+            return False, reason
+        return self.log_suitable_for_validation(rule_id, dataset_name)
+
+    @staticmethod
+    def _extract_targets_from_output_variables(rule: dict, domain: str) -> List[str]:
+        output_variables: List[str] = rule.get("output_variables", [])
+        target_names: List[str] = []
+        seen: set[str] = set()
+        for var in output_variables:
+            name = var.replace("--", domain or "", 1)
+            if name not in seen:
+                seen.add(name)
+                target_names.append(name)
+        return target_names
+
+    @staticmethod
+    def _extract_targets_from_conditions(
+        rule: dict, domain: str, column_names: List[str]
+    ) -> List[str]:
+        target_names: List[str] = []
+        seen: set[str] = set()
+        conditions: ConditionInterface = rule["conditions"]
+        for condition in conditions.values():
+            target: str = condition["value"].get("target")
+            if target is None:
+                continue
+            target = target.replace("--", domain or "")
+            op_related_pattern: str = RuleProcessor.get_operator_related_pattern(
+                condition.get("operator"), target
+            )
+            if op_related_pattern is not None:
+                for name in column_names:
+                    if re.match(op_related_pattern, name) and name not in seen:
+                        seen.add(name)
+                        target_names.append(name)
+            else:
+                if target not in seen:
+                    seen.add(target)
+                    target_names.append(target)
+        return target_names
+
+    @staticmethod
+    def extract_target_names_from_rule(
+        rule: dict, domain: str, column_names: List[str]
+    ) -> List[str]:
+        r"""
+        Extracts target from each item of condition list.
+
+        Some operators require reporting additional column names when
+        extracting target names. An operator has a certain pattern,
+        to which these column names have to correspond. So we
+        have a mapping like {operator: pattern} to find the
+        necessary pattern and extract matching column names.
+        Example:
+            column: TSVAL
+            operator: additional_columns_empty
+            pattern: ^TSVAL\d+$ (starts with TSVAL and ends with number)
+            additional columns: TSVAL1, TSVAL2, TSVAL3 etc.
+        """
+        if rule.get("output_variables"):
+            return RuleProcessor._extract_targets_from_output_variables(rule, domain)
+        return RuleProcessor._extract_targets_from_conditions(
+            rule, domain, column_names
+        )
+
+    @staticmethod
+    def extract_referenced_variables_from_rule(rule: dict):
+        """
+        Extracts a list of all variables referenced in a rule.
+        """
+        target_names: List[str] = []
+        conditions: ConditionInterface = rule["conditions"]
+        for condition in conditions.values():
+            target = condition["value"].get("target")
+            comparator = condition["value"].get("comparator")
+            if target:
+                target_names.append(target)
+            if comparator:
+                target_names.append(comparator)
+        return target_names
+
+    @staticmethod
+    def get_operator_related_pattern(operator: str, target: str) -> Optional[str]:
+        # {operator: pattern} mapping
+        operator_related_patterns: dict = {
+            "additional_columns_empty": rf"^{target}\d+$",
+            "additional_columns_not_empty": rf"^{target}\d+$",
+        }
+        return operator_related_patterns.get(operator)
+
+    @staticmethod
+    def extract_message_from_rule(rule: dict) -> str:
+        """
+        Extracts message from rule.
+        """
+        actions: List[dict] = rule["actions"]
+        return actions[0]["params"]["message"]
